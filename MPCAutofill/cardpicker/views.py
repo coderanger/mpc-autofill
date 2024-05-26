@@ -1,10 +1,14 @@
+import copy
 import itertools
 import json
 from collections import defaultdict
 from random import sample
 from typing import Any, Callable, TypeVar, Union, cast
+from urllib.parse import urljoin
 
 import pycountry
+import requests
+import sentry_sdk
 from elasticsearch_dsl.index import Index
 from pydantic import ValidationError
 
@@ -64,6 +68,9 @@ from cardpicker.search.search_functions import (
     retrieve_cardback_identifiers,
 )
 from cardpicker.tags import Tags
+from cardpicker.utils import merge_tags
+
+UPSTREAM_ID_OFFSET = 10000
 
 # https://mypy.readthedocs.io/en/stable/generics.html#declaring-decorators
 F = TypeVar("F", bound=Callable[..., Any])
@@ -140,6 +147,20 @@ def post_editor_search(request: HttpRequest) -> HttpResponse:
                 query=query, card_type=card_type, search_settings=editor_search_request.searchSettings
             )
             results[query][card_type.value] = hits
+    if settings.UPSTREAM_URL is not None:
+        upstream_json_body = copy.deepcopy(json.loads(request.body))
+        sources = upstream_json_body["searchSettings"]["sourceSettings"]["sources"]
+        upstream_sources = [(id - UPSTREAM_ID_OFFSET, enabled) for id, enabled in sources if id >= UPSTREAM_ID_OFFSET]
+        upstream_json_body["searchSettings"]["sourceSettings"]["sources"] = upstream_sources
+        resp = requests.post(urljoin(settings.UPSTREAM_URL, "2/searchResults/"), json=upstream_json_body)
+        resp.raise_for_status()
+        for query, query_data in resp.json()["results"].items():
+            for card_type, upstream_hits in query_data.items():
+                hits = results.setdefault(query, {}).setdefault(card_type, [])
+                existing = set(hits)
+                for upstream_hit in upstream_hits:
+                    if upstream_hit not in existing:
+                        hits.append(upstream_hit)
     return JsonResponse(EditorSearchResponse(results=results).model_dump())
 
 
@@ -205,6 +226,13 @@ def post_cards(request: HttpRequest) -> HttpResponse:
         card.identifier: card.serialise()
         for card in Card.objects.select_related("source").filter(identifier__in=cards_request.cardIdentifiers)
     }
+    if settings.UPSTREAM_URL is not None:
+        upstream_card_identifiers = list(set(json.loads(request.body)["card_identifiers"]) - results.keys())
+        resp = requests.post(
+            urljoin(settings.UPSTREAM_URL, "2/cards/"), json={"card_identifiers": upstream_card_identifiers}
+        )
+        resp.raise_for_status()
+        results.update(resp.json()["results"])
     return JsonResponse(CardsResponse(results=results).model_dump())
 
 
@@ -219,6 +247,12 @@ def get_sources(request: HttpRequest) -> HttpResponse:
         raise BadRequestException("Expected GET request.")
 
     results = {str(source.pk): source.serialise() for source in Source.objects.order_by("ordinal", "pk")}
+    if settings.UPSTREAM_URL is not None:
+        resp = requests.get(urljoin(settings.UPSTREAM_URL, "2/sources/"))
+        resp.raise_for_status()
+        for data in resp.json()["results"].values():
+            data["pk"] = data["pk"] + UPSTREAM_ID_OFFSET
+            results[data["pk"]] = data
     return JsonResponse(SourcesResponse(results=results).model_dump())
 
 
@@ -245,6 +279,18 @@ def get_languages(request: HttpRequest) -> HttpResponse:
 
     if request.method != "GET":
         raise BadRequestException("Expected GET request.")
+    languages = [
+        {"name": language.name, "code": row[0].upper()}
+        for row in Card.objects.order_by().values_list("language").distinct()
+        if (language := pycountry.languages.get(alpha_2=row[0])) is not None
+    ]
+    if settings.UPSTREAM_URL is not None:
+        resp = requests.get(urljoin(settings.UPSTREAM_URL, "2/languages/"))
+        resp.raise_for_status()
+        existing = set(x["name"] for x in languages)
+        for lang in resp.json()["languages"]:
+            if lang["name"] not in existing:
+                languages.append(lang)
     return JsonResponse(
         LanguagesResponse(
             languages=sorted(
@@ -269,9 +315,14 @@ def get_tags(request: HttpRequest) -> HttpResponse:
 
     if request.method != "GET":
         raise BadRequestException("Expected GET request.")
+    tags = sorted([tag.serialise() for tag in Tags().tags.values() if tag.parent is None], key=lambda x: x.name)
+    if settings.UPSTREAM_URL is not None:
+        resp = requests.get(urljoin(settings.UPSTREAM_URL, "2/tags/"))
+        resp.raise_for_status()
+        tags = merge_tags(tags, resp.json()["tags"])
     return JsonResponse(
         TagsResponse(
-            tags=sorted([tag.serialise() for tag in Tags().tags.values() if tag.parent is None], key=lambda x: x.name)
+            tags=tags
         ).model_dump()
     )
 
@@ -288,6 +339,17 @@ def post_cardbacks(request: HttpRequest) -> HttpResponse:
 
     cardbacks_request = CardbacksRequest.model_validate(json.loads(request.body))
     cardbacks = retrieve_cardback_identifiers(search_settings=cardbacks_request.searchSettings)
+    if settings.UPSTREAM_URL is not None:
+        upstream_json_body = copy.deepcopy(json.loads(request.body))
+        sources = upstream_json_body["searchSettings"]["sourceSettings"]["sources"]
+        upstream_sources = [(id - UPSTREAM_ID_OFFSET, enabled) for id, enabled in sources if id >= UPSTREAM_ID_OFFSET]
+        upstream_json_body["searchSettings"]["sourceSettings"]["sources"] = upstream_sources
+        resp = requests.post(urljoin(settings.UPSTREAM_URL, "2/cardbacks/"), json=upstream_json_body)
+        resp.raise_for_status()
+        existing = set(cardbacks)
+        for card_id in resp.json()["cardbacks"]:
+            if card_id not in existing:
+                cardbacks.append(card_id)
     return JsonResponse(CardbacksResponse(cardbacks=cardbacks).model_dump())
 
 
@@ -394,6 +456,14 @@ def get_contributions(request: HttpRequest) -> HttpResponse:
         raise BadRequestException("Expected GET request.")
 
     sources, card_count_by_type, total_database_size = summarise_contributions()
+    if settings.UPSTREAM_URL is not None:
+        resp = requests.get(urljoin(settings.UPSTREAM_URL, "2/contributions/"))
+        resp.raise_for_status()
+        upstream_data = resp.json()
+        sources.extend(upstream_data["sources"])
+        for key, count in upstream_data["card_count_by_type"].items():
+            card_count_by_type[key] = card_count_by_type.get(key, 0) + count
+        total_database_size += upstream_data["total_database_size"]
     return JsonResponse(
         ContributionsResponse(
             sources=sources, cardCountByType=card_count_by_type, totalDatabaseSize=total_database_size

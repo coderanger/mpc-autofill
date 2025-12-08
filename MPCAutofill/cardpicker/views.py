@@ -28,7 +28,11 @@ from cardpicker.documents import CardSearch
 from cardpicker.integrations.integrations import get_configured_game_integration
 from cardpicker.integrations.patreon import get_patreon_campaign_details, get_patrons
 from cardpicker.models import Card, CardTypes, DFCPair, Source, summarise_contributions
-from cardpicker.schema_types import CardbacksRequest, CardbacksResponse
+from cardpicker.schema_types import Card as SerializedCard
+from cardpicker.schema_types import (
+    CardbacksRequest,
+    CardbacksResponse,
+)
 from cardpicker.schema_types import Cards as SampleCards
 from cardpicker.schema_types import (
     CardsRequest,
@@ -56,7 +60,14 @@ from cardpicker.schema_types import (
     SampleCardsResponse,
     SearchEngineHealthResponse,
     SortBy,
+)
+from cardpicker.schema_types import Source as SerializedSource
+from cardpicker.schema_types import (
+    SourceContribution,
     SourcesResponse,
+)
+from cardpicker.schema_types import Tag as SerializedTag
+from cardpicker.schema_types import (
     TagsResponse,
 )
 from cardpicker.search.search_functions import (
@@ -92,6 +103,7 @@ class ErrorWrappers:
             try:
                 return func(*args, **kwargs)
             except ValidationError as e:
+                raise
                 # send pydantic validation errors to client
                 error = ErrorResponse(
                     name="Schema error/s",
@@ -106,6 +118,7 @@ class ErrorWrappers:
                 error = ErrorResponse(name="Bad request", message=bad_request_exception.args[0])
                 return JsonResponse(error.model_dump(), status=400)
             except Exception as e:
+                raise
                 # sentry_sdk.capture_exception(e)
                 error = ErrorResponse(name=f"Unhandled {e.__class__.__name__}", message=str(e.args[0]))
                 return JsonResponse(error.model_dump(), status=500)
@@ -148,11 +161,11 @@ def post_editor_search(request: HttpRequest) -> HttpResponse:
             )
             results[query][card_type.value] = hits
     if settings.UPSTREAM_URL is not None:
-        upstream_json_body = copy.deepcopy(json.loads(request.body))
+        upstream_json_body = json.loads(request.body)
         sources = upstream_json_body["searchSettings"]["sourceSettings"]["sources"]
         upstream_sources = [(id - UPSTREAM_ID_OFFSET, enabled) for id, enabled in sources if id >= UPSTREAM_ID_OFFSET]
         upstream_json_body["searchSettings"]["sourceSettings"]["sources"] = upstream_sources
-        resp = requests.post(urljoin(settings.UPSTREAM_URL, "2/searchResults/"), json=upstream_json_body)
+        resp = requests.post(urljoin(settings.UPSTREAM_URL, "2/editorSearch/"), json=upstream_json_body)
         resp.raise_for_status()
         for query, query_data in resp.json()["results"].items():
             for card_type, upstream_hits in query_data.items():
@@ -206,6 +219,24 @@ def post_explore_search(request: HttpRequest) -> HttpResponse:
         for card in Card.objects.select_related("source").filter(identifier__in=card_ids)
     }
     cards = [card_id_object_dict[card_id] for card_id in card_ids]
+    # Only show federated data if we're past the local results. Because of pagination
+    # this can't easily to a global fixup so some things might appear twice across different
+    # pages.
+    if settings.UPSTREAM_URL is not None:
+        upstream_json_body = json.loads(request.body)
+        sources = upstream_json_body["searchSettings"]["sourceSettings"]["sources"]
+        upstream_sources = [(id - UPSTREAM_ID_OFFSET, enabled) for id, enabled in sources if id >= UPSTREAM_ID_OFFSET]
+        upstream_json_body["searchSettings"]["sourceSettings"]["sources"] = upstream_sources
+        upstream_json_body["pageStart"] = max(explore_search_request.pageStart - count, 0)
+        cards_to_show = explore_search_request.pageSize - len(cards)
+        upstream_json_body["pageSize"] = min(max(cards_to_show * 2, 1), EXPLORE_SEARCH_MAX_PAGE_SIZE)
+        resp = requests.post(urljoin(settings.UPSTREAM_URL, "2/exploreSearch/"), json=upstream_json_body)
+        resp.raise_for_status()
+        data = resp.json()
+        dedup_cards = [c for c in data["cards"] if c["identifier"] not in card_id_object_dict]
+        for c in dedup_cards[:cards_to_show]:
+            cards.append(SerializedCard.model_validate(c))
+        count += data["count"]
     return JsonResponse(ExploreSearchResponse(cards=cards, count=count).model_dump())
 
 
@@ -227,13 +258,13 @@ def post_cards(request: HttpRequest) -> HttpResponse:
         for card in Card.objects.select_related("source").filter(identifier__in=cards_request.cardIdentifiers)
     }
     if settings.UPSTREAM_URL is not None:
-        upstream_card_identifiers = list(set(json.loads(request.body)["card_identifiers"]) - results.keys())
+        upstream_card_identifiers = list(set(json.loads(request.body)["cardIdentifiers"]) - results.keys())
         if upstream_card_identifiers:
             resp = requests.post(
-                urljoin(settings.UPSTREAM_URL, "2/cards/"), json={"card_identifiers": upstream_card_identifiers}
+                urljoin(settings.UPSTREAM_URL, "2/cards/"), json={"cardIdentifiers": upstream_card_identifiers}
             )
             resp.raise_for_status()
-            results.update(resp.json()["results"])
+            results.update({k: SerializedCard.model_validate(v) for k, v in resp.json()["results"].items()})
     return JsonResponse(CardsResponse(results=results).model_dump())
 
 
@@ -249,11 +280,13 @@ def get_sources(request: HttpRequest) -> HttpResponse:
 
     results = {str(source.pk): source.serialise() for source in Source.objects.order_by("ordinal", "pk")}
     if settings.UPSTREAM_URL is not None:
+        local_source_names = {s.name for s in results.values()}
         resp = requests.get(urljoin(settings.UPSTREAM_URL, "2/sources/"))
         resp.raise_for_status()
         for data in resp.json()["results"].values():
-            data["pk"] = data["pk"] + UPSTREAM_ID_OFFSET
-            results[data["pk"]] = data
+            if data["name"] not in local_source_names:
+                data["pk"] = data["pk"] + UPSTREAM_ID_OFFSET
+                results[str(data["pk"])] = SerializedSource.model_validate(data)
     return JsonResponse(SourcesResponse(results=results).model_dump())
 
 
@@ -320,12 +353,8 @@ def get_tags(request: HttpRequest) -> HttpResponse:
     if settings.UPSTREAM_URL is not None:
         resp = requests.get(urljoin(settings.UPSTREAM_URL, "2/tags/"))
         resp.raise_for_status()
-        tags = merge_tags(tags, resp.json()["tags"])
-    return JsonResponse(
-        TagsResponse(
-            tags=tags
-        ).model_dump()
-    )
+        tags = [SerializedTag.from_dict(t) for t in merge_tags([t.to_dict() for t in tags], resp.json()["tags"])]
+    return JsonResponse(TagsResponse(tags=tags).model_dump())
 
 
 @csrf_exempt
@@ -461,10 +490,11 @@ def get_contributions(request: HttpRequest) -> HttpResponse:
         resp = requests.get(urljoin(settings.UPSTREAM_URL, "2/contributions/"))
         resp.raise_for_status()
         upstream_data = resp.json()
-        sources.extend(upstream_data["sources"])
-        for key, count in upstream_data["card_count_by_type"].items():
+        for upstream_source in upstream_data["sources"]:
+            sources.append(SourceContribution.model_validate(upstream_source))
+        for key, count in upstream_data["cardCountByType"].items():
             card_count_by_type[key] = card_count_by_type.get(key, 0) + count
-        total_database_size += upstream_data["total_database_size"]
+        total_database_size += upstream_data["totalDatabaseSize"]
     return JsonResponse(
         ContributionsResponse(
             sources=sources, cardCountByType=card_count_by_type, totalDatabaseSize=total_database_size

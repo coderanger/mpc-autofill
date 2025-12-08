@@ -259,3 +259,6 @@ Q_CLUSTER = {
     "label": "Django Q2",
     "orm": "default",
 }
+
+# Server-to-server cross linking.
+UPSTREAM_URL = env("UPSTREAM_URL", default=None)
